@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from provider import Provider, ProviderRejected
+from recovery import Lookup, Step, recovery_step
 
 ORDER = "demo-order"
 CASES = {"return-1": 5000, "return-2": 2500, "return-3": 2000}
@@ -436,35 +437,48 @@ def dispatch(
         if not verify_audit(db):
             raise ValueError("audit chain invalid")
         w = get(db, op)
-        if w["receipt"]:
+        state = {
+            "receipt": bool(w["receipt"]),
+            "unknown": bool(w["provider_unknown"]),
+            "reservation": w["provider_attempt_reserved"],
+        }
+        route = recovery_step(**state)
+        if route is Step.RETURN_RECEIPT:
             found = json.loads(w["receipt"])
             checked_receipt(found, op, req)
             return {"result": "already_acknowledged", "receipt": found}
-        if w["provider_unknown"] == 0 and w["provider_attempt_reserved"] == 2:
+        if route is Step.RETURN_REJECTION:
             return {
                 "result": "denied",
                 "reason": "provider previously rejected this operation",
             }
         try:
             found = provider.lookup(op)
+            lookup = Lookup.FOUND if found is not None else Lookup.MISSING
         except unavailable_error:
-            return pending(db, op, "lookup", "provider lookup unavailable")
-        if found is not None:
+            found, lookup = None, Lookup.UNAVAILABLE
+
+        route = recovery_step(**state, lookup=lookup)
+        if route is Step.RECONCILE:
             return acknowledge(db, op, req, found, "reconciled", remote)
-        if w["provider_unknown"]:
+        if route is Step.HOLD_LOOKUP:
+            return pending(db, op, "lookup", "provider lookup unavailable")
+        if route is Step.HOLD_UNKNOWN:
             return pending(
                 db,
                 op,
                 "lookup",
                 "no matching receipt visible; do not resend automatically",
             )
-        if w["provider_attempt_reserved"]:
+        if route is Step.HOLD_RESERVED:
             audit(db, "provider_in_flight", op=op)
             return {
                 "result": "pending",
                 "reason": "provider submission reserved; do not resend",
                 "op_id": op,
             }
+        if route is not Step.RECHECK_APPROVAL:
+            raise ValueError("unexpected recovery transition")
         problem = validate(db, w, req, gate)
         if problem:
             audit(db, "denied", op=op, reason=problem)
